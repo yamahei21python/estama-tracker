@@ -257,5 +257,21 @@ check("heartbeat carries uploaded snapshot stats",
 check("verify_db stats include max_run_id of that file",
       r.verify_db(db)["max_run_id"] == rt_local_max_run_id())
 
+# pre-run pull check runs once per process: main() checks before
+# run_log_open, the job's own call must not pull again and erase the row
+import runtrack.jobs as rt_jobs  # noqa: E402
+import runtrack.state as rt_state  # noqa: E402
+pull_checks = []
+orig_pull_check = rt_jobs._pull_if_remote_newer
+rt_jobs._pull_if_remote_newer = lambda: pull_checks.append(1) or True
+rt_state.PRE_RUN_PULL_DONE = False
+try:
+    rt_jobs._pre_run_pull()
+    rt_jobs._pre_run_pull()
+finally:
+    rt_jobs._pull_if_remote_newer = orig_pull_check
+    rt_state.PRE_RUN_PULL_DONE = False
+check("pre-run pull check runs once per process", len(pull_checks) == 1)
+
 print("\nRESULT:", "ALL PASS" if not fails else f"FAILURES: {fails}")
 sys.exit(1 if fails else 0)

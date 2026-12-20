@@ -9,11 +9,26 @@ from runtrack.storage_ops import _pull_if_remote_newer
 from runtrack.ban import enforce_ban, apply_bans, prune_candidates
 from runtrack.scraper import run_scraper
 from runtrack.storage_ops import upload_db, job_pull as _job_pull
+from runtrack import state
 from common import now_jst
 
 
 def _pre_run_pull() -> None:
-    if _pull_if_remote_newer():
+    """Pull the remote DB if another writer is ahead; once per process.
+
+    main() calls this before inserting the run_log row so the pull
+    cannot erase the row. The job functions call it again at their
+    start (direct callers still get the check), but that second call
+    must not pull again: the heartbeat timestamp stays newer than the
+    local DB's newest ok row until a run row survives to publish, so
+    a second check would pull and erase the row main() just inserted
+    (run ids then never advance).
+    """
+    if state.PRE_RUN_PULL_DONE:
+        return
+    pulled = _pull_if_remote_newer()
+    state.PRE_RUN_PULL_DONE = True
+    if pulled:
         log("pre-run: pulled remote DB before the run")
 
 def _archive_best_effort():
