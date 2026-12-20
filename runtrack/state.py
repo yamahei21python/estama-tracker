@@ -10,3 +10,4 @@ from datetime import datetime
 
 CURRENT_RUN_ID: int | None = None   # run_log id of the active job
 RUN_STARTED_AT: datetime | None = None  # naive JST; set right before the job
+PRE_RUN_PULL_DONE: bool = False     # main() already did the pre-run pull check
