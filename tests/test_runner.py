@@ -119,6 +119,8 @@ con.close()
 # upload_db: a failed post-write verification retries once, then
 # restores the previous live blob so the branch never keeps a bad DB.
 import runtrack.storage_ops as sto  # noqa: E402
+import runtrack.heartbeat as rt_hb  # noqa: E402
+from runtrack.db import local_max_run_id as rt_local_max_run_id  # noqa: E402
 puts, restores = [], []
 orig = (sto.backend_name, sto.storage_put, sto.storage_verify,
         sto.gh_live_blob, sto.gh_restore)
@@ -177,16 +179,16 @@ check("overlap run exits 0 with SKIP", p.returncode == 0 and "SKIP" in p.stdout)
 holder.terminate()
 holder.wait(timeout=10)
 
-# run_log: the SKIP above must have been recorded in the DB
+# run_log: SKIP does not write a run_log row (permanent fix round 2)
 con = sqlite3.connect(db)
-con.executescript((ROOT / "app" / "schema.sql").read_text())  # ensure run_log exists
-con.commit()
-rows = con.execute(
+rows_after_skip = con.execute(
     "SELECT job, status, detail FROM run_log ORDER BY run_id").fetchall()
-check("run_log records lock SKIP",
-      any(r[0] == "checkpoint" and r[1] == "skip" for r in rows))
+check("SKIP does not write run_log",
+      not any(r[0] == "checkpoint" and r[1] == "skip" for r in rows_after_skip))
+con.close()
 
 # run_log open/close lifecycle
+con = sqlite3.connect(db)
 rid = r.run_log_open("prune")
 r.run_log_close(rid, "ok", "banned=0")
 row = con.execute(
@@ -234,6 +236,26 @@ check("scrape_log links run + records outcomes",
       and rows[1][2] == "fail" and "503" in rows[1][4]
       and rows[2][0] is None and rows[2][2] == "empty")
 con.close()
+
+# heartbeat stats come from the uploaded snapshot, not the local DB
+# (2026-12-13 deadlock: a local-only run_log row pushed the heartbeat
+# ahead of the published DB and the guard refused every later upload)
+captured = {}
+orig_put = rt_hb.storage_put
+rt_hb.storage_put = lambda key, path: captured.update(
+    json.loads(Path(path).read_text()))
+try:
+    rt_hb.write_heartbeat(
+        "checkpoint", "uploaded stats",
+        uploaded={"max_run_id": 999, "snapshots": 12345, "db_bytes": 678})
+finally:
+    rt_hb.storage_put = orig_put
+check("heartbeat carries uploaded snapshot stats",
+      captured.get("max_run_id") == 999
+      and captured.get("snapshots") == 12345
+      and captured.get("db_bytes") == 678)
+check("verify_db stats include max_run_id of that file",
+      r.verify_db(db)["max_run_id"] == rt_local_max_run_id())
 
 print("\nRESULT:", "ALL PASS" if not fails else f"FAILURES: {fails}")
 sys.exit(1 if fails else 0)

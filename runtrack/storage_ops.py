@@ -144,8 +144,13 @@ def upload_db() -> dict:
             log(f"upload: prev copy skipped ({type(exc).__name__}: {exc})")
     try:
         snapshot_copy(DB, staging)
-        verify_db(staging)  # the copy itself must be intact before it can go live
+        # The copy itself must be intact before it can go live. Its
+        # stats describe the object actually published; the heartbeat
+        # is written from these, not from the local DB, which keeps
+        # changing after upload (retention, later runs).
+        uploaded = verify_db(staging)
         size = staging.stat().st_size
+        uploaded["db_bytes"] = size
         prev_blob = (gh_live_blob(LIVE_KEY)
                      if backend_name() == "github" else None)
         storage_put(LIVE_KEY, staging)
@@ -171,5 +176,5 @@ def upload_db() -> dict:
             raise IOError("live object verification failed after restore")
     finally:
         staging.unlink(missing_ok=True)
-    log(f"upload ok: {LIVE_KEY} {size} bytes, stats={stats}, backend={backend_name()}")
-    return stats
+    log(f"upload ok: {LIVE_KEY} {size} bytes, stats={uploaded}, backend={backend_name()}")
+    return uploaded
