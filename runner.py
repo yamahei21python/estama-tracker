@@ -187,8 +187,8 @@ def job_ranking():
 
 
 # --------------------------------------------------------------- heartbeat ----
-def write_heartbeat(job, detail, finished_at=None):
-    return heartbeat.write_heartbeat(job, detail, finished_at)
+def write_heartbeat(job, detail, finished_at=None, uploaded=None):
+    return heartbeat.write_heartbeat(job, detail, finished_at, uploaded)
 
 
 def read_heartbeat():
@@ -241,7 +241,6 @@ def main() -> int:
         fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         log(f"SKIP {job}: another run holds the lock")
-        run_log_mark(job, "skip", "another run holds the lock")
         return 0
     if job == "guard":
         max_age = 90.0
@@ -268,6 +267,19 @@ def main() -> int:
     # ノート: RUN_STARTED_AT は naive JST。
     # 外部 heartbeat の parse_timestamp も naive JST を返すため、比較可能。
     RUN_STARTED_AT = now_jst().replace(tzinfo=None)
+    if JOBS[job].publishes:
+        # Pull BEFORE inserting the run_log row. The row used to be
+        # inserted first and then erased when the job's pre-run pull
+        # replaced the local DB, so the published DB never gained the
+        # row and run ids stopped advancing. The job still calls
+        # _pre_run_pull itself; after this pull that check is a no-op,
+        # and if this pull fails the job's own attempt raises inside
+        # the job, where it is recorded as a FAIL row.
+        try:
+            jobs._pre_run_pull()
+        except Exception as exc:
+            log(f"pre-run pull failed before run_log_open "
+                f"(job will retry): {type(exc).__name__}: {exc}")
     run_id = run_log_open(job)
     import runtrack.state as state
     state.RUN_STARTED_AT = RUN_STARTED_AT
@@ -281,7 +293,7 @@ def main() -> int:
     finished_at = run_log_close(run_id, "ok", detail)
     if JOBS[job].publishes:
         try:
-            publish()
+            uploaded = publish()
         except Exception as exc:
             log(f"publish failed after ok: {type(exc).__name__}: {exc}")
             run_log_close(run_id, "fail",
@@ -289,7 +301,7 @@ def main() -> int:
             return 1
         _retention_best_effort()
         try:
-            write_heartbeat(job, detail, finished_at)
+            write_heartbeat(job, detail, finished_at, uploaded)
         except Exception as exc:
             log(f"heartbeat failed (job ok): {type(exc).__name__}: {exc}")
     log(f"DONE {job}")

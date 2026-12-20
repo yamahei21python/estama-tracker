@@ -51,8 +51,13 @@ def job_checkpoint() -> str:
     # already been written above.
     _db_retention_best_effort()
     return f"snapshots +{after - before} ({before} -> {after})"
-def publish() -> None:
-    upload_db()
+def publish() -> dict:
+    """Upload the DB, then best-effort dashboard/notify.
+
+    Returns the uploaded snapshot's stats (snapshots, max_run_id,
+    db_bytes) for the heartbeat.
+    """
+    uploaded = upload_db()
     try:
         run_scraper(["estama_tracker.py", "dashboard", "--out",
                      str(DASHBOARD)])
@@ -64,6 +69,7 @@ def publish() -> None:
         run_scraper(["estama_tracker.py", "notify"])
     except Exception as exc:
         log(f"publish: notify skipped: {exc}")
+    return uploaded
 
 
 def job_ranking() -> str:
