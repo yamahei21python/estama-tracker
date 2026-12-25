@@ -273,5 +273,51 @@ finally:
     rt_state.PRE_RUN_PULL_DONE = False
 check("pre-run pull check runs once per process", len(pull_checks) == 1)
 
+# pull must not leave a stale -journal beside the replaced DB: a hot
+# journal from a killed run rolls back onto the new file and truncates
+# it (2026-12-22 outage). Old DB + sidecars are quarantined, not lost.
+from runtrack.db import local_db_state  # noqa: E402
+check("local_db_state ok/missing/unreadable",
+      local_db_state(db) == "ok"
+      and local_db_state(SCRATCH / "app" / "nope.db") == "missing"
+      and local_db_state(bad) == "unreadable")
+Path(str(db) + "-journal").write_bytes(b"stale journal")
+sto.job_pull()
+check("pull removes stale journal from beside the DB",
+      not Path(str(db) + "-journal").exists())
+quarantined = sorted((SCRATCH / "staging").glob("estama-quarantine-*.db"))
+check("pull quarantines old DB with its journal",
+      len(quarantined) == 1
+      and Path(str(quarantined[0]) + "-journal").exists())
+check("pulled DB intact after replace", local_db_state(db) == "ok")
+
+# an unreadable local DB recovers via pull instead of being treated as
+# empty (run_id 0) and overwritten hourly
+db.write_bytes(b"not a database" * 100)
+check("corrupt local DB reads unreadable", local_db_state(db) == "unreadable")
+check("pre-run pull recovers unreadable local DB",
+      sto._pull_if_remote_newer() is True and local_db_state(db) == "ok")
+check("corrupt local DB quarantined on recovery",
+      len(sorted((SCRATCH / "staging").glob("estama-quarantine-*.db"))) == 2)
+
+# a previous run killed during upload leaves heartbeat behind local;
+# the next job publishes that backlog before scraping (2026-12-25)
+backlog_uploads = []
+orig_hb_read, orig_upload = rt_jobs.read_heartbeat, rt_jobs.upload_db
+rt_jobs.upload_db = lambda: backlog_uploads.append(1) or {}
+try:
+    rt_state.CURRENT_RUN_ID = 10
+    rt_jobs.read_heartbeat = lambda: {"max_run_id": 9}
+    rt_jobs._publish_unpublished_backlog()
+    check("no backlog publish when heartbeat is current",
+          backlog_uploads == [])
+    rt_jobs.read_heartbeat = lambda: {"max_run_id": 7}
+    rt_jobs._publish_unpublished_backlog()
+    check("backlog published when heartbeat lags local runs",
+          backlog_uploads == [1])
+finally:
+    rt_jobs.read_heartbeat, rt_jobs.upload_db = orig_hb_read, orig_upload
+    rt_state.CURRENT_RUN_ID = None
+
 print("\nRESULT:", "ALL PASS" if not fails else f"FAILURES: {fails}")
 sys.exit(1 if fails else 0)
