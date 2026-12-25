@@ -319,5 +319,25 @@ finally:
     rt_jobs.read_heartbeat, rt_jobs.upload_db = orig_hb_read, orig_upload
     rt_state.CURRENT_RUN_ID = None
 
+# a zero-row checkpoint (quiet morning) publishes instead of failing
+counts = iter([100, 100])
+saved = {k: getattr(rt_jobs, k) for k in
+         ("_pre_run_pull", "_publish_unpublished_backlog",
+          "_archive_best_effort", "snapshot_count", "run_scraper",
+          "_db_retention_best_effort")}
+try:
+    rt_jobs._pre_run_pull = lambda: None
+    rt_jobs._publish_unpublished_backlog = lambda: None
+    rt_jobs._archive_best_effort = lambda: None
+    rt_jobs.snapshot_count = lambda db: next(counts)
+    rt_jobs.run_scraper = lambda *a, **k: None
+    rt_jobs._db_retention_best_effort = lambda: None
+    detail = rt_jobs.job_checkpoint()
+    check("zero-row checkpoint returns +0 detail",
+          detail == "snapshots +0 (100 -> 100)")
+finally:
+    for k, v in saved.items():
+        setattr(rt_jobs, k, v)
+
 print("\nRESULT:", "ALL PASS" if not fails else f"FAILURES: {fails}")
 sys.exit(1 if fails else 0)
