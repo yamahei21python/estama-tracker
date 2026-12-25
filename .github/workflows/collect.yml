@@ -4,13 +4,18 @@ name: Collect (stateless runner)
 # R2, the job writes it back. Nothing survives between runs, so the VM
 # and this workflow are interchangeable.
 #
-# rollout plan (2026-11-05):
-#   1. manual `workflow_dispatch` with mode=primary a few times, compare
-#      scrape success / duration / upload with the VM
-#   2. once green, either keep the VM as primary and schedule this with
-#      mode=backup (guard: only run when the VM's heartbeat is stale),
-#      or move the schedule here and disable the VM cron
+# Primary since 2026-12-26: the VM runner died silently too often
+# (2026-12-22..25 outage) and its local DB corruption could not
+# self-recover. Scheduled runs are primary; workflow_dispatch with
+# mode=backup remains for guard-checked manual takeover tests.
+# Cron is UTC: checkpoint hourly at :10 (JST :10), ranking daily
+# 21:18 UTC = 06:18 JST. The ranking cron also matches the hourly
+# checkpoint cron at 21:10 UTC only, never the same minute, and the
+# concurrency group serializes writers regardless.
 on:
+  schedule:
+    - cron: "10 * * * *"
+    - cron: "18 21 * * *"
   workflow_dispatch:
     inputs:
       job:
@@ -33,14 +38,15 @@ concurrency:
 
 permissions:
   contents: read
+  id-token: write  # OIDC token for the R2 gateway; no shared secret
 
 jobs:
   collect:
     runs-on: ubuntu-latest
     timeout-minutes: 50
     env:
-      GATEWAY_TOKEN: ${{ secrets.GATEWAY_TOKEN }}
       GATEWAY_BASE: ${{ vars.GATEWAY_BASE }}
+      JOB: ${{ (github.event_name == 'schedule' && github.event.schedule == '18 21 * * *') && 'ranking' || (inputs.job || 'checkpoint') }}
     steps:
       - uses: actions/checkout@v4
 
@@ -58,8 +64,6 @@ jobs:
           base = (os.environ.get("GATEWAY_BASE") or "").strip()
           if not base.startswith("https://"):
               raise SystemExit("vars.GATEWAY_BASE is missing (repo variable, e.g. https://estama-r2.<acct>.workers.dev)")
-          if not os.environ.get("GATEWAY_TOKEN"):
-              raise SystemExit("secrets.GATEWAY_TOKEN is missing")
           with open("storage.json", "w", encoding="utf-8") as fh:
               json.dump({"backend": "gateway", "gateway_base": base}, fh)
           print("storage.json: gateway ->", base)
@@ -81,9 +85,9 @@ jobs:
         if: steps.guard.outputs.run != 'false'
         run: python runner.py pull
 
-      - name: Run ${{ inputs.job }}
+      - name: Run ${{ env.JOB }}
         if: steps.guard.outputs.run != 'false'
-        run: python runner.py '${{ inputs.job }}'
+        run: python runner.py '${{ env.JOB }}'
 
       - name: Report artifact size
         if: always()

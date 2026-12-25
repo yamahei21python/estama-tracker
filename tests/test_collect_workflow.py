@@ -6,9 +6,9 @@ Two things are tested here:
    on. Text assertions on purpose: PyYAML is not a project dependency
    (CI installs only requests + beautifulsoup4), and these are order /
    presence invariants, not schema checks.
-       - manual dispatch only for now (no schedule until it is proven)
+       - scheduled primary (checkpoint hourly, ranking daily) + manual dispatch
        - one writer: concurrency group + cancel-in-progress: false
-       - the token is never echoed and comes from secrets
+       - auth is OIDC (id-token: write), no shared secret, never echoed
        - pull runs before the job, so the job never starts from an empty DB
 2. `runner.py guard` semantics, including the CLI contract: an unknown
    state must take over (exit 3), never silently skip.
@@ -34,8 +34,12 @@ text = WORKFLOW.read_text(encoding="utf-8")
 # ------------------------------------------------------------- triggers
 check("workflow file exists", WORKFLOW.exists())
 check("manual dispatch exists", "workflow_dispatch:" in text)
-check("no schedule yet (manual rollout first)",
-      not re.search(r"^\s*schedule:", text, re.M))
+check("schedule is the primary trigger",
+      re.search(r"^\s*schedule:", text, re.M)
+      and '- cron: "10 * * * *"' in text
+      and '- cron: "18 21 * * *"' in text)
+check("ranking cron selects the ranking job",
+      "github.event.schedule == '18 21 * * *'" in text)
 check("job choice is constrained", "options: [checkpoint, ranking]" in text)
 check("backup mode exists", "options: [primary, backup]" in text)
 
@@ -46,19 +50,20 @@ check("never cancel a run in progress", "cancel-in-progress: false" in text)
 check("no other concurrency group",
       len(re.findall(r"^\s*group:", text, re.M)) == 1)
 
-# ------------------------------------------------------------- secrets
-check("token comes from a repo secret",
-      "${{ secrets.GATEWAY_TOKEN }}" in text)
+# ---------------------------------------------------------------- auth
+check("OIDC permission granted", "id-token: write" in text)
+check("no shared-secret reference",
+      "secrets.GATEWAY_TOKEN" not in text)
 check("base URL comes from a repo variable",
       "${{ vars.GATEWAY_BASE }}" in text)
 check("token is never printed", "echo $GATEWAY_TOKEN" not in text
-      and "echo ${{ secrets.GATEWAY_TOKEN }}" not in text)
+      and "ACTIONS_ID_TOKEN" not in text)
 check("storage.json is generated, not committed",
       '"gateway_base": base' in text)
 
 # --------------------------------------------------------- step order
 pull_at = text.find("python runner.py pull")
-job_at = text.find("python runner.py '${{ inputs.job }}'")
+job_at = text.find("python runner.py '${{ env.JOB }}'")
 check("pull step exists", pull_at > 0)
 check("job step exists", job_at > 0)
 check("pull runs before the job", 0 < pull_at < job_at)
@@ -78,27 +83,28 @@ except ImportError:  # pragma: no cover - depends on the environment
 else:
     doc = yaml.safe_load(text)
     trigger = doc.get("on", doc.get(True)) or {}
-    check("yaml: only workflow_dispatch triggers",
-          set(trigger) == {"workflow_dispatch"})
+    check("yaml: schedule + workflow_dispatch triggers",
+          set(trigger) == {"schedule", "workflow_dispatch"})
     conc = doc.get("concurrency") or {}
     check("yaml: concurrency group", conc.get("group") == "estama-db-writer")
     check("yaml: cancel-in-progress is false",
           conc.get("cancel-in-progress") is False)
-    check("yaml: read-only permissions",
-          (doc.get("permissions") or {}).get("contents") == "read")
+    check("yaml: read-only contents + OIDC id-token permissions",
+          (doc.get("permissions") or {}).get("contents") == "read"
+          and (doc.get("permissions") or {}).get("id-token") == "write")
     job = (doc.get("jobs") or {}).get("collect") or {}
     check("yaml: single job", list(doc.get("jobs") or {}) == ["collect"])
     check("yaml: job timeout is bounded", job.get("timeout-minutes") == 50)
     steps = job.get("steps") or []
     runs = [str(s.get("run", "")) for s in steps]
     pull_i = next(i for i, r in enumerate(runs) if "runner.py pull" in r)
-    job_i = next(i for i, r in enumerate(runs) if "runner.py '${{ inputs.job }}'" in r)
+    job_i = next(i for i, r in enumerate(runs) if "runner.py '${{ env.JOB }}'" in r)
     check("yaml: pull step before job step", pull_i < job_i)
     check("yaml: checkpoint never runs without a DB pull",
           all("checkpoint" not in r for r in runs[:pull_i]))
     env = job.get("env") or {}
-    check("yaml: job env carries the token",
-          env.get("GATEWAY_TOKEN") == "${{ secrets.GATEWAY_TOKEN }}")
+    check("yaml: job env carries no shared secret",
+          "GATEWAY_TOKEN" not in env)
 
 # ------------------------------------------------------- guard semantics
 SCRATCH = Path(tempfile.mkdtemp(prefix="estama-collect-test-"))

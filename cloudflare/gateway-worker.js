@@ -1,17 +1,106 @@
 // estama-r2 gateway Worker.
 // Maps the URL path to an R2 key in the bucket bound as DB.
-// Auth: every request must carry "Authorization: Bearer <GATEWAY_TOKEN>"
-// (a Worker secret). Fails closed when the secret is not set.
+// Auth: "Authorization: Bearer <token>" where the token is either
+//   (a) the GATEWAY_TOKEN Worker secret (VM runner), or
+//   (b) a GitHub Actions OIDC JWT for this repo's main branch
+//       (stateless GHA runner; no shared secret to provision).
+// Fails closed: anything else is 401 before any R2 access.
 //   PUT    /<key>   store the request body under <key>
 //   GET    /<key>   return the object body (404 when missing)
 //   HEAD   /<key>   200 with X-Object-Size + ETag headers (404 when missing)
 //   DELETE /<key>   delete the object
 //   POST   /__copy  JSON {"src": "<key>", "dst": "<key>"} server-side copy
+
+const OIDC_ISSUER = "https://token.actions.githubusercontent.com";
+const OIDC_AUDIENCE = "estama-r2-gateway";
+const OIDC_REPOSITORY = "yamahei21python/estama-tracker";
+const OIDC_REF = "refs/heads/main";
+const JWKS_URL = OIDC_ISSUER + "/.well-known/jwks";
+const JWKS_TTL_MS = 60 * 60 * 1000;
+
+// Module-scope JWKS cache: key id -> imported CryptoKey. Workers reuse
+// isolates, so this avoids a JWKS fetch per request; the TTL bounds
+// how long a rotated-out GitHub key stays trusted.
+let jwksCache = { fetchedAt: 0, keys: new Map() };
+
+function b64urlToBytes(s) {
+  const b64 = s.replace(/-/g, "+").replace(/_/g, "/")
+    + "=".repeat((4 - (s.length % 4)) % 4);
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function b64urlToJson(s) {
+  return JSON.parse(new TextDecoder().decode(b64urlToBytes(s)));
+}
+
+async function oidcKey(kid) {
+  const now = Date.now();
+  if (now - jwksCache.fetchedAt > JWKS_TTL_MS || !jwksCache.keys.has(kid)) {
+    const res = await fetch(JWKS_URL);
+    if (!res.ok) throw new Error("jwks fetch failed");
+    const { keys } = await res.json();
+    const imported = new Map();
+    for (const jwk of keys || []) {
+      if (jwk.kty !== "RSA" || !jwk.kid) continue;
+      imported.set(jwk.kid, await crypto.subtle.importKey(
+        "jwk", jwk,
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false, ["verify"]));
+    }
+    jwksCache = { fetchedAt: now, keys: imported };
+  }
+  return jwksCache.keys.get(kid) || null;
+}
+
+// Verify a GitHub Actions OIDC JWT. Claims pin the token to this
+// repo's main branch and our audience, so a workflow in any other
+// repo (or a fork PR ref) cannot write the bucket.
+async function verifyOidc(token) {
+  const parts = token.split(".");
+  if (parts.length !== 3) return false;
+  let header, claims;
+  try {
+    header = b64urlToJson(parts[0]);
+    claims = b64urlToJson(parts[1]);
+  } catch {
+    return false;
+  }
+  if (header.alg !== "RS256" || !header.kid) return false;
+  if (claims.iss !== OIDC_ISSUER) return false;
+  const aud = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
+  if (!aud.includes(OIDC_AUDIENCE)) return false;
+  if (typeof claims.exp !== "number"
+      || claims.exp * 1000 <= Date.now()) return false;
+  if (claims.repository !== OIDC_REPOSITORY) return false;
+  if (claims.ref !== OIDC_REF) return false;
+  let key;
+  try {
+    key = await oidcKey(header.kid);
+  } catch {
+    return false;
+  }
+  if (!key) return false;
+  try {
+    return await crypto.subtle.verify(
+      "RSASSA-PKCS1-v1_5", key,
+      b64urlToBytes(parts[2]),
+      new TextEncoder().encode(parts[0] + "." + parts[1]));
+  } catch {
+    return false;
+  }
+}
+
 export default {
   async fetch(request, env) {
-    const token = env.GATEWAY_TOKEN;
     const auth = request.headers.get("Authorization") || "";
-    if (!token || auth !== `Bearer ${token}`) {
+    const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+    const authorized = bearer !== ""
+      && ((env.GATEWAY_TOKEN && bearer === env.GATEWAY_TOKEN)
+          || await verifyOidc(bearer));
+    if (!authorized) {
       return new Response("unauthorized", { status: 401 });
     }
 
