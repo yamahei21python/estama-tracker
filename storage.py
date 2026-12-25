@@ -16,9 +16,11 @@ to exactly one backend, selected at call time:
   to the R2 key), with .db objects gzip-compressed exactly like the
   GitHub backend - the raw DB (106 MB on 2026-11-05) would exceed the
   Workers 100 MB request-body limit uncompressed. Auth is a Bearer
-  token: `GATEWAY_TOKEN` in the environment when it is set (GitHub
-  Actions, repo secret), otherwise the custom.estama-r2 connector
-  surrogate fills it on egress so no token sits on this VM.
+  token: a GitHub Actions OIDC JWT on the stateless runner (the
+  Worker verifies issuer/audience/repository/ref, so no shared
+  secret), else `GATEWAY_TOKEN` in the environment, else the
+  custom.estama-r2 connector surrogate fills it on egress so no
+  token sits on this VM.
   `storage_get` reads objects back (that is what makes the runner
   stateless); it is not implemented for the GitHub backend. The gateway
   has no LIST endpoint, so listing (archive retention) is unavailable
@@ -257,10 +259,12 @@ def _gh_delete(key: str) -> None:
 
 # ------------------------------------------------- Worker gateway backend --
 # Objects live in an R2 bucket behind a Cloudflare Worker. The Worker
-# checks a Bearer token (its GATEWAY_TOKEN secret) and maps the URL path
-# to the R2 key. Auth: the custom.estama-r2 connector surrogate, swapped
-# for the real token on egress to the Worker host (same mechanics as the
-# GitHub backend), so the token itself never sits on this VM. The Worker
+# checks a Bearer token (its GATEWAY_TOKEN secret, or a GitHub Actions
+# OIDC JWT pinned to this repo's main branch) and maps the URL path
+# to the R2 key. On the VM, auth rides the custom.estama-r2 connector
+# surrogate, swapped for the real token on egress to the Worker host
+# (same mechanics as the GitHub backend), so the token itself never
+# sits on this VM. The Worker
 # base URL is not secret and lives in storage.json as gateway_base.
 # There is no server-side copy - upload_db writes the live key directly,
 # as with every other backend.
@@ -313,14 +317,52 @@ def _gw_url(key: str) -> str:
     return _gw_base() + "/" + urllib.parse.quote(key, safe="/")
 
 
+OIDC_AUDIENCE = "estama-r2-gateway"
+_oidc_cache: dict = {"token": None, "exp": 0}
+
+
+def _oidc_token() -> str | None:
+    """GitHub Actions OIDC token for the gateway, or None off Actions.
+
+    The Worker verifies the JWT (issuer, audience, repository, ref),
+    so the runner needs no shared secret. Cached until 60s before
+    expiry; the exp claim is only decoded, never trusted for auth.
+    A failed fetch raises: silently falling back to no auth would
+    turn a provisioning error into confusing 401s downstream.
+    """
+    import time
+
+    if _oidc_cache["token"] and time.time() < _oidc_cache["exp"] - 60:
+        return _oidc_cache["token"]
+    req_url = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL")
+    req_token = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
+    if not req_url or not req_token:
+        return None
+    sep = "&" if "?" in req_url else "?"
+    url = f"{req_url}{sep}audience={urllib.parse.quote(OIDC_AUDIENCE)}"
+    req = urllib.request.Request(url, method="GET")
+    req.add_header("Authorization", f"Bearer {req_token}")
+    req.add_header("User-Agent", "estama-tracker/1.0")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        token = json.loads(resp.read())["value"]
+    payload = token.split(".")[1]
+    payload += "=" * (-len(payload) % 4)
+    exp = json.loads(base64.urlsafe_b64decode(payload))["exp"]
+    _oidc_cache.update(token=token, exp=exp)
+    return token
+
+
 def _gw_authorize(req: urllib.request.Request, url: str) -> None:
     """Authorize a gateway request.
 
-    GATEWAY_TOKEN in the environment wins and is sent directly: that is
-    how GitHub Actions runs (repo secret, no connector on the runner).
-    On the VM the variable is unset and the connector surrogate fills
-    the header on egress, so no token sits on disk.
+    Priority: GitHub Actions OIDC token (stateless runner, no shared
+    secret), then GATEWAY_TOKEN in the environment sent directly,
+    then the connector surrogate on the VM (no token on disk).
     """
+    oidc = _oidc_token()
+    if oidc:
+        req.add_header("Authorization", f"Bearer {oidc}")
+        return
     token = os.environ.get("GATEWAY_TOKEN")
     if token:
         req.add_header("Authorization", f"Bearer {token}")

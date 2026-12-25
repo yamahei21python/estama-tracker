@@ -71,6 +71,58 @@ check("wrong token -> 401", (await call("GET", "estama.db.gz", { auth: "Bearer n
 check("401 on PUT writes nothing", store.size === 0 && (await call("PUT", "x.gz", { body: new Uint8Array([1]), auth: "Bearer nope" })).status === 401);
 check("still nothing stored", store.size === 0);
 
+// --- GitHub Actions OIDC ---------------------------------------------
+const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+const jwk = publicKey.export({ format: "jwk" });
+jwk.kid = "test-key-1"; jwk.alg = "RS256"; jwk.use = "sig";
+const realFetch = globalThis.fetch;
+globalThis.fetch = async (url, opts) => {
+  if (String(url) === "https://token.actions.githubusercontent.com/.well-known/jwks") {
+    return new Response(JSON.stringify({ keys: [jwk] }),
+                        { headers: { "content-type": "application/json" } });
+  }
+  return realFetch(url, opts);
+};
+const b64url = (buf) => Buffer.from(buf).toString("base64url");
+function signJwt(claims, key = privateKey, kid = "test-key-1") {
+  const head = b64url(JSON.stringify({ alg: "RS256", kid, typ: "JWT" }));
+  const body = b64url(JSON.stringify(claims));
+  const sig = crypto.sign("sha256", Buffer.from(head + "." + body), key);
+  return head + "." + body + "." + b64url(sig);
+}
+const nowSec = Math.floor(Date.now() / 1000);
+const goodClaims = {
+  iss: "https://token.actions.githubusercontent.com",
+  aud: "estama-r2-gateway",
+  exp: nowSec + 600, iat: nowSec,
+  repository: "yamahei21python/estama-tracker",
+  ref: "refs/heads/main",
+};
+const oidcAuth = (claims, key, kid) => "Bearer " + signJwt(claims, key, kid);
+check("valid OIDC JWT -> not 401",
+      (await call("GET", "absent.db.gz", { auth: oidcAuth(goodClaims) })).status === 404);
+check("OIDC PUT works",
+      (await call("PUT", "oidc.json", { body: new Uint8Array([7]), auth: oidcAuth(goodClaims) })).status === 200);
+for (const [name, claims] of [
+  ["wrong repository", { ...goodClaims, repository: "someone/else" }],
+  ["wrong ref", { ...goodClaims, ref: "refs/pull/1/merge" }],
+  ["wrong audience", { ...goodClaims, aud: "other" }],
+  ["wrong issuer", { ...goodClaims, iss: "https://example.com" }],
+  ["expired", { ...goodClaims, exp: nowSec - 10 }],
+]) {
+  check("OIDC " + name + " -> 401",
+        (await call("GET", "oidc.json", { auth: oidcAuth(claims) })).status === 401);
+}
+const otherKey = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey;
+check("OIDC bad signature -> 401",
+      (await call("GET", "oidc.json", { auth: oidcAuth(goodClaims, otherKey) })).status === 401);
+check("OIDC unknown kid -> 401",
+      (await call("GET", "oidc.json", { auth: oidcAuth(goodClaims, privateKey, "nope") })).status === 401);
+check("OIDC garbage JWT -> 401",
+      (await call("GET", "oidc.json", { auth: "Bearer aaa.bbb.ccc" })).status === 401);
+await call("DELETE", "oidc.json");
+
+
 // --- PUT -> GET round trip -------------------------------------------
 // Stand-in for a gzipped SQLite file: not valid gzip on purpose, the
 // Worker must move bytes and never inspect or re-encode them.
