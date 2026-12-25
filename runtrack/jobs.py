@@ -2,7 +2,8 @@
 from __future__ import annotations
 from runtrack.env import APP, DB, DASHBOARD, SHOPS_JSON, BANNED_JSON, log
 from storage import storage_put
-from runtrack.db import snapshot_count
+from runtrack.db import local_max_run_id, snapshot_count
+from runtrack.heartbeat import read_heartbeat
 from runtrack.archive import (expected_business_date, maybe_archive,
                               _retention_best_effort, _db_retention_best_effort)
 from runtrack.storage_ops import _pull_if_remote_newer
@@ -31,6 +32,34 @@ def _pre_run_pull() -> None:
     if pulled:
         log("pre-run: pulled remote DB before the run")
 
+def _publish_unpublished_backlog() -> None:
+    """Upload first when a previous run never reached publish.
+
+    A run killed during upload (VM restart, 2026-12-25) leaves the
+    local DB ahead of the heartbeat. Without this, those increments
+    only go out if the NEXT scrape also succeeds; publishing the
+    backlog first makes each run's data durable on its own. The
+    heartbeat is deliberately not written here: it stays behind
+    until a full job+publish completes, so a second kill simply
+    repeats this idempotent upload next run.
+    """
+    try:
+        payload = read_heartbeat()
+        remote_id = int(payload["max_run_id"]) if payload else None
+    except Exception as exc:
+        log(f"backlog publish skipped (heartbeat unreadable: {exc})")
+        return
+    if remote_id is None:
+        return
+    # main() already inserted this run's row, so local == remote + 1
+    # is the normal state; anything beyond that is unpublished backlog.
+    current = state.CURRENT_RUN_ID or local_max_run_id()
+    if remote_id < current - 1:
+        log(f"backlog: heartbeat run_id {remote_id} is behind local "
+            f"{current - 1}; publishing unpublished increments first")
+        upload_db()
+
+
 def _archive_best_effort():
     try:
         maybe_archive(now_jst())
@@ -53,6 +82,7 @@ def job_prune() -> str:
     return f"banned={len(candidates)}"
 def job_checkpoint() -> str:
     _pre_run_pull()
+    _publish_unpublished_backlog()
     _archive_best_effort()
     before = snapshot_count(DB)
     run_scraper(["estama_scraper.py", "--all-shops", "--import-db"])
@@ -89,6 +119,7 @@ def publish() -> dict:
 
 def job_ranking() -> str:
     _pre_run_pull()
+    _publish_unpublished_backlog()
     _archive_best_effort()
     run_scraper(["ranking_scraper.py", "--area", "all", "--import-db",
                  "--save-json", "--sync-watchlist",

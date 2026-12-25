@@ -7,7 +7,8 @@ from runtrack.env import DB, LIVE_KEY, PREV_OBJ, STAGING_DIR, log
 from storage import (backend_name, gw_path, gh_live_blob, gh_restore,
                      storage_copy_object, storage_copy_verify, storage_delete,
                      storage_get, storage_put, storage_verify)
-from runtrack.db import verify_db, local_last_ok, local_max_run_id, snapshot_copy
+from runtrack.db import (verify_db, local_db_state, local_last_ok,
+                         local_max_run_id, snapshot_copy)
 from runtrack.heartbeat import read_heartbeat
 from runtrack import state
 from common import parse_timestamp, now_jst
@@ -25,7 +26,16 @@ def job_pull() -> str:
 
     The download lands next to the DB, is verified, and only then
     replaces it. A failed download, a corrupt gzip, or a broken SQLite
-    file leaves the previous DB (and its WAL) untouched.
+    file leaves the previous DB (and its sidecars) untouched.
+
+    Sidecars (-journal/-wal/-shm) belong to the old file. A stale
+    -journal left by a killed run is a hot journal for the OLD DB;
+    if it survives the replace, SQLite rolls it back onto the NEW
+    file on first open and truncates the new DB to the old size
+    (2026-12-22 outage: pull verified ok, DB malformed seconds
+    later). When a journal exists or the old DB is unreadable, the
+    old DB and its sidecars are quarantined into staging instead of
+    deleted, so unpublished increments stay recoverable.
     """
     tmp = DB.with_name(DB.name + ".download")
     tmp.unlink(missing_ok=True)
@@ -33,11 +43,37 @@ def job_pull() -> str:
         if not storage_get(LIVE_KEY, tmp):
             raise RuntimeError(f"{LIVE_KEY} not found in {backend_name()}")
         stats = verify_db(tmp)
-        # The old WAL belongs to the old file; applying it to the new
-        # one would corrupt it. Drop it only once the new DB is proven.
-        for suffix in ("-wal", "-shm"):
-            Path(str(DB) + suffix).unlink(missing_ok=True)
+        with open(tmp, "r+b") as fh:
+            os.fsync(fh.fileno())
+        sidecars = [Path(str(DB) + s) for s in ("-journal", "-wal", "-shm")]
+        if DB.exists() and (sidecars[0].exists()
+                            or local_db_state() == "unreadable"):
+            STAGING_DIR.mkdir(parents=True, exist_ok=True)
+            quarantine = STAGING_DIR / (
+                f"estama-quarantine-{now_jst():%Y%m%d-%H%M%S-%f}.db")
+            os.replace(DB, quarantine)
+            for sidecar in sidecars:
+                if sidecar.exists():
+                    os.replace(sidecar,
+                               Path(str(quarantine) + sidecar.name[len(DB.name):]))
+            log(f"pull: quarantined previous local DB -> {quarantine} "
+                f"(stale journal or unreadable local DB)")
+        else:
+            for sidecar in sidecars:
+                sidecar.unlink(missing_ok=True)
         os.replace(tmp, DB)
+        dir_fd = os.open(DB.parent, os.O_DIRECTORY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+        # Re-verify after the replace: the 2026-12-22 corruption only
+        # appeared once the replaced file was opened in place.
+        placed = verify_db(DB)
+        if (placed["snapshots"] != stats["snapshots"]
+                or placed["max_run_id"] != stats["max_run_id"]):
+            raise RuntimeError(
+                f"pull: DB changed across replace: {stats} -> {placed}")
     finally:
         tmp.unlink(missing_ok=True)
     log(f"pull ok: {DB} {DB.stat().st_size} bytes, stats={stats}, "
@@ -56,6 +92,16 @@ def _pull_if_remote_newer() -> bool:
     Equal ids with a newer stamp still mean "something else's rows" in
     the fork case, so the time check runs as well.
     """
+    if local_db_state() == "unreadable":
+        # A corrupt local DB is not an empty one. Pull the verified
+        # live DB to resume service; job_pull quarantines the corrupt
+        # file (and any stale journal) instead of overwriting it, so
+        # unpublished increments remain recoverable. If the pull
+        # fails, the corrupt local DB is left untouched.
+        log("pre-run: local DB is unreadable; pulling live DB "
+            "(corrupt local DB will be quarantined)")
+        job_pull()
+        return True
     payload = read_heartbeat()
     local_id = local_max_run_id()
     try:
@@ -67,7 +113,7 @@ def _pull_if_remote_newer() -> bool:
             f"{local_id}); pulling before the run")
         job_pull()
         return True
-    remote = _as_jst_naive(payload.get("finished_at"))
+    remote = _as_jst_naive(payload.get("finished_at") if payload else None)
     if remote is None:
         return False
     local_raw = local_last_ok()

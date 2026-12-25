@@ -56,6 +56,29 @@ def snapshot_count(path: Path) -> int:
         con.close()
 
 
+def local_db_state(path: Path | None = None) -> str:
+    """'missing', 'ok', or 'unreadable' for the local DB file.
+
+    'unreadable' (file exists but integrity_check fails or the file
+    cannot be opened) must never be conflated with 'missing': treating
+    a corrupt local DB as empty made the pre-run pull overwrite it
+    hourly, and a stale -journal left by a killed run then rolled
+    back onto the freshly pulled file, truncating it (2026-12-22).
+    """
+    path = DB if path is None else path
+    if not path.exists():
+        return "missing"
+    try:
+        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            row = con.execute("PRAGMA integrity_check").fetchone()
+            return "ok" if row and row[0] == "ok" else "unreadable"
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return "unreadable"
+
+
 def local_last_ok() -> str | None:
     """finished_at of the newest successful local run (None when unknown)."""
     if not DB.exists():
