@@ -90,7 +90,11 @@ def job_checkpoint() -> str:
     after = snapshot_count(DB)
     log(f"checkpoint: snapshots {before} -> {after} (+{after - before})")
     if after <= before:
-        raise RuntimeError("checkpoint imported no new rows - refusing to upload")
+        # A quiet morning can legitimately import zero rows (2026-12-26
+        # 08:12 JST on GHA: 74 shops patrolled, +0). Failing the job
+        # left the heartbeat stale and looked like an outage; publish
+        # anyway so the heartbeat detail carries the +0 as the signal.
+        log("checkpoint: WARNING imported no new rows; publishing anyway")
     # Shrink before publish so the uploaded object (and the archive of
     # tomorrow) carry the bounded DB. The archive of the closed day has
     # already been written above.
