@@ -122,6 +122,34 @@ check("OIDC garbage JWT -> 401",
       (await call("GET", "oidc.json", { auth: "Bearer aaa.bbb.ccc" })).status === 401);
 await call("DELETE", "oidc.json");
 
+// --- Cron Trigger dispatch -------------------------------------------
+const dispatches = [];
+globalThis.fetch = async (url, opts) => {
+  dispatches.push({ url: String(url), opts });
+  return new Response(null, { status: 204 });
+};
+async function runCron(cron, cronEnv) {
+  const pending = [];
+  await worker.scheduled({ cron }, cronEnv,
+                         { waitUntil: (p) => pending.push(p) });
+  await Promise.all(pending);
+}
+await runCron("10 * * * *", { ...env, GH_DISPATCH_TOKEN: "pat" });
+check("cron :10 dispatches checkpoint",
+      dispatches.length === 1
+      && dispatches[0].url.endsWith("/actions/workflows/collect.yml/dispatches")
+      && JSON.parse(dispatches[0].opts.body).inputs.job === "checkpoint"
+      && dispatches[0].opts.headers.Authorization === "Bearer pat");
+await runCron("18 21 * * *", { ...env, GH_DISPATCH_TOKEN: "pat" });
+check("cron 21:18 UTC dispatches ranking",
+      dispatches.length === 2
+      && JSON.parse(dispatches[1].opts.body).inputs.job === "ranking");
+await runCron("10 * * * *", { ...env });
+check("cron without token dispatches nothing", dispatches.length === 2);
+await runCron("0 0 * * *", { ...env, GH_DISPATCH_TOKEN: "pat" });
+check("unknown cron ignored", dispatches.length === 2);
+globalThis.fetch = realFetch;
+
 
 // --- PUT -> GET round trip -------------------------------------------
 // Stand-in for a gzipped SQLite file: not valid gzip on purpose, the
