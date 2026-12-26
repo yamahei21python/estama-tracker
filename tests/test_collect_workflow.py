@@ -37,9 +37,9 @@ check("manual dispatch exists", "workflow_dispatch:" in text)
 check("schedule is the primary trigger",
       re.search(r"^\s*schedule:", text, re.M)
       and '- cron: "10 * * * *"' in text
-      and '- cron: "18 21 * * *"' in text)
+      and '- cron: "20 21 * * *"' in text)
 check("ranking cron selects the ranking job",
-      "github.event.schedule == '18 21 * * *'" in text)
+      "github.event.schedule == '20 21 * * *'" in text)
 check("job choice is constrained", "options: [checkpoint, ranking]" in text)
 check("backup mode exists", "options: [primary, backup]" in text)
 
