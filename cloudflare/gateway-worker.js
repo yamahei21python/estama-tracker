@@ -93,7 +93,55 @@ async function verifyOidc(token) {
   }
 }
 
+// Cron Triggers (UTC): checkpoint hourly at :10 JST, ranking daily
+// 06:18 JST. GitHub's own schedule dropped/delayed runs by up to an
+// hour (2026-12-26), so the Worker dispatches the workflow instead;
+// the GitHub schedule stays as fallback and the workflow concurrency
+// group plus heartbeat guard absorb double runs. Auth is a
+// fine-grained PAT (this repo only, Actions: write) in the
+// GH_DISPATCH_TOKEN Worker secret.
+const CRON_JOBS = {
+  "10 * * * *": "checkpoint",
+  "18 21 * * *": "ranking",
+};
+
+async function dispatchWorkflow(env, job) {
+  if (!env.GH_DISPATCH_TOKEN) {
+    console.log(`cron dispatch skipped (${job}): GH_DISPATCH_TOKEN unset`);
+    return;
+  }
+  const resp = await fetch(
+    "https://api.github.com/repos/yamahei21python/estama-tracker"
+      + "/actions/workflows/collect.yml/dispatches",
+    {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${env.GH_DISPATCH_TOKEN}`,
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "estama-r2-gateway",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        ref: "main",
+        inputs: { job, mode: "primary" },
+      }),
+    });
+  console.log(`cron dispatch ${job}: HTTP ${resp.status}`);
+  if (!resp.ok) {
+    throw new Error(`workflow_dispatch ${job} failed: HTTP ${resp.status}`);
+  }
+}
+
 export default {
+  async scheduled(event, env, ctx) {
+    const job = CRON_JOBS[event.cron];
+    if (!job) {
+      console.log(`cron ignored: ${event.cron}`);
+      return;
+    }
+    ctx.waitUntil(dispatchWorkflow(env, job));
+  },
+
   async fetch(request, env) {
     const auth = request.headers.get("Authorization") || "";
     const bearer = auth.startsWith("Bearer ") ? auth.slice(7) : "";
