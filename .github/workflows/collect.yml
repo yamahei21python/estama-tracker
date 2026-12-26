@@ -9,13 +9,13 @@ name: Collect (stateless runner)
 # self-recover. Scheduled runs are primary; workflow_dispatch with
 # mode=backup remains for guard-checked manual takeover tests.
 # Cron is UTC: checkpoint hourly at :10 (JST :10), ranking daily
-# 21:18 UTC = 06:18 JST. The ranking cron also matches the hourly
+# 21:20 UTC = 06:20 JST. The ranking cron also matches the hourly
 # checkpoint cron at 21:10 UTC only, never the same minute, and the
 # concurrency group serializes writers regardless.
 on:
   schedule:
     - cron: "10 * * * *"
-    - cron: "18 21 * * *"
+    - cron: "20 21 * * *"
   workflow_dispatch:
     inputs:
       job:
@@ -46,7 +46,7 @@ jobs:
     timeout-minutes: 50
     env:
       GATEWAY_BASE: ${{ vars.GATEWAY_BASE }}
-      JOB: ${{ (github.event_name == 'schedule' && github.event.schedule == '18 21 * * *') && 'ranking' || (inputs.job || 'checkpoint') }}
+      JOB: ${{ (github.event_name == 'schedule' && github.event.schedule == '20 21 * * *') && 'ranking' || (inputs.job || 'checkpoint') }}
     steps:
       - uses: actions/checkout@v4
 

@@ -94,7 +94,7 @@ async function verifyOidc(token) {
 }
 
 // Cron Triggers (UTC): checkpoint hourly at :10 JST, ranking daily
-// 06:18 JST. GitHub's own schedule dropped/delayed runs by up to an
+// 06:20 JST. GitHub's own schedule dropped/delayed runs by up to an
 // hour (2026-12-26), so the Worker dispatches the workflow instead;
 // the GitHub schedule stays as fallback and the workflow concurrency
 // group plus heartbeat guard absorb double runs. Auth is a
@@ -102,7 +102,7 @@ async function verifyOidc(token) {
 // GH_DISPATCH_TOKEN Worker secret.
 const CRON_JOBS = {
   "10 * * * *": "checkpoint",
-  "18 21 * * *": "ranking",
+  "20 21 * * *": "ranking",
 };
 
 async function dispatchWorkflow(env, job) {

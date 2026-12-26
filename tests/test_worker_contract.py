@@ -140,7 +140,7 @@ check("cron :10 dispatches checkpoint",
       && dispatches[0].url.endsWith("/actions/workflows/collect.yml/dispatches")
       && JSON.parse(dispatches[0].opts.body).inputs.job === "checkpoint"
       && dispatches[0].opts.headers.Authorization === "Bearer pat");
-await runCron("18 21 * * *", { ...env, GH_DISPATCH_TOKEN: "pat" });
+await runCron("20 21 * * *", { ...env, GH_DISPATCH_TOKEN: "pat" });
 check("cron 21:18 UTC dispatches ranking",
       dispatches.length === 2
       && JSON.parse(dispatches[1].opts.body).inputs.job === "ranking");
